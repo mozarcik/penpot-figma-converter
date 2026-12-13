@@ -99,6 +99,17 @@ impl V {
             _ => None,
         }
     }
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut V> {
+        match self {
+            V::O(items) => items.iter_mut().find(|(k, _)| *k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    pub fn remove(&mut self, key: &str) {
+        if let V::O(items) = self {
+            items.retain(|(k, _)| *k != key);
+        }
+    }
     pub fn set(&mut self, key: &'static str, val: V) {
         if let V::O(items) = self {
             match items.iter_mut().find(|(k, _)| *k == key) {

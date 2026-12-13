@@ -3,6 +3,7 @@
 use crate::doc::{f, Tree};
 use fig_kiwi::V;
 use std::collections::HashMap;
+use std::rc::Rc;
 use tiny_skia::*;
 
 pub struct Renderer<'a> {
@@ -10,6 +11,8 @@ pub struct Renderer<'a> {
     pub blobs: Vec<&'a [u8]>,
     db: fontdb::Database,
     font_cache: HashMap<fontdb::ID, Vec<u8>>,
+    extra: &'a [(String, Vec<u8>)],
+    images: HashMap<String, Option<Rc<Pixmap>>>,
     pub warnings: Vec<String>,
 }
 
@@ -63,10 +66,10 @@ struct Style {
 }
 
 impl<'a> Renderer<'a> {
-    pub fn new(tree: &'a Tree<'a>, blobs: Vec<&'a [u8]>) -> Self {
+    pub fn new(tree: &'a Tree<'a>, blobs: Vec<&'a [u8]>, extra: &'a [(String, Vec<u8>)]) -> Self {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
-        Renderer { tree, blobs, db, font_cache: HashMap::new(), warnings: vec![] }
+        Renderer { tree, blobs, db, font_cache: HashMap::new(), extra, images: HashMap::new(), warnings: vec![] }
     }
 
     fn warn(&mut self, m: &str) {
@@ -112,9 +115,20 @@ impl<'a> Renderer<'a> {
         let ty = tree.ty(idx);
         let t = if ty == "CANVAS" { parent } else { parent.pre_concat(matrix(v)) };
         let opacity = f(v, "opacity").unwrap_or(1.0) as f32;
-        if opacity < 0.999 {
+        let blur = v
+            .get("effects")
+            .map(|e| e.arr())
+            .unwrap_or(&[])
+            .iter()
+            .filter(|e| e.get("type").and_then(V::str) == Some("FOREGROUND_BLUR") && !matches!(e.get("visible"), Some(V::Bool(false))))
+            .filter_map(|e| f(e, "radius"))
+            .fold(0.0f64, f64::max) as f32;
+        if opacity < 0.999 || blur > 0.0 {
             let mut layer = Pixmap::new(pm.width(), pm.height()).unwrap();
             self.draw_inner(idx, t, &mut layer, clip);
+            if blur > 0.0 {
+                box_blur(&mut layer, blur / 2.0 * t.sx.abs().max(t.kx.abs()).max(0.0001));
+            }
             pm.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint { opacity, ..Default::default() }, Transform::identity(), None);
         } else {
             self.draw_inner(idx, t, pm, clip);
@@ -140,7 +154,13 @@ impl<'a> Renderer<'a> {
                     Some("DROP_SHADOW") if e.get("visible").map(|x| !matches!(x, V::Bool(false))).unwrap_or(true) => {
                         self.drop_shadow(e, &paths, t, pm, clip)
                     }
-                    Some("FOREGROUND_BLUR") | Some("BACKGROUND_BLUR") | Some("INNER_SHADOW") => self.warn("blur/inner-shadow effects are not rendered"),
+                    Some("BACKGROUND_BLUR") if e.get("visible").map(|x| !matches!(x, V::Bool(false))).unwrap_or(true) => {
+                        let sigma = f(e, "radius").unwrap_or(0.0) as f32 / 2.0 * t.sx.abs().max(t.kx.abs()).max(0.0001);
+                        let mut layer = pm.clone();
+                        box_blur(&mut layer, sigma);
+                        let mask = shape_mask(pm, &paths, t, clip);
+                        pm.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), Some(&mask));
+                    }
                     _ => {}
                 }
             }
@@ -148,6 +168,11 @@ impl<'a> Renderer<'a> {
             for p in &paths {
                 for fl in fills {
                     self.fill_path(p, fl, t, w, h, pm, clip, FillRule::Winding);
+                }
+            }
+            for e in v.get("effects").map(|e| e.arr()).unwrap_or(&[]) {
+                if e.get("type").and_then(V::str) == Some("INNER_SHADOW") && !matches!(e.get("visible"), Some(V::Bool(false))) {
+                    self.inner_shadow(e, &paths, t, pm, clip);
                 }
             }
             self.draw_strokes(v, ty, &paths, t, w, h, pm, clip);
@@ -169,7 +194,20 @@ impl<'a> Renderer<'a> {
                 }
             }
         } else if ty == "BOOLEAN_OPERATION" {
-            self.warn("boolean operations are rendered as plain groups");
+            let paths: Vec<Path> = self.bool_paths(idx).into_iter().collect();
+            let mut fills = v.get("fillPaints").map(|a| a.arr().to_vec()).unwrap_or_default();
+            if fills.is_empty() {
+                if let Some(&c) = tree.nodes[idx].children.first() {
+                    fills = tree.nodes[c].v.get("fillPaints").map(|a| a.arr().to_vec()).unwrap_or_default();
+                }
+            }
+            for p in &paths {
+                for fl in &fills {
+                    self.fill_path(p, fl, t, w, h, pm, clip, FillRule::EvenOdd);
+                }
+            }
+            self.draw_strokes(v, "BOOLEAN_OPERATION", &paths, t, w, h, pm, clip);
+            return;
         }
         let clip_ref = new_clip.as_ref().or(clip);
         for &c in &tree.nodes[idx].children {
@@ -254,7 +292,8 @@ impl<'a> Renderer<'a> {
                     })
                     .unwrap_or(Transform::identity());
                 let inv = gm.invert()?;
-                let st = t.pre_concat(Transform::from_scale(w, h)).pre_concat(inv);
+                let _ = t;
+                let st = Transform::from_scale(w, h).pre_concat(inv);
                 p.shader = if k == "GRADIENT_LINEAR" {
                     LinearGradient::new(Point::from_xy(0.0, 0.5), Point::from_xy(1.0, 0.5), stops, SpreadMode::Pad, st)?
                 } else {
@@ -271,7 +310,44 @@ impl<'a> Renderer<'a> {
     #[allow(clippy::too_many_arguments)]
     fn fill_path(&mut self, path: &Path, paint: &V, t: Transform, w: f32, h: f32, pm: &mut Pixmap, clip: Option<&Mask>, rule: FillRule) {
         if paint.get("type").and_then(V::str) == Some("IMAGE") {
-            self.warn("image paints are not rendered");
+            if matches!(paint.get("visible"), Some(V::Bool(false))) {
+                return;
+            }
+            let Some(pix) = self.image(paint) else {
+                self.warn("image fill could not be loaded (missing image data)");
+                return;
+            };
+            let (iw, ih) = (pix.width() as f32, pix.height() as f32);
+            let mode = paint.get("imageScaleMode").and_then(V::str).unwrap_or("FILL");
+            let (sx, sy, tx, ty) = match mode {
+                "STRETCH" => (w / iw, h / ih, 0.0, 0.0),
+                "FIT" => {
+                    let s = (w / iw).min(h / ih);
+                    (s, s, (w - iw * s) / 2.0, (h - ih * s) / 2.0)
+                }
+                "TILE" => {
+                    let s = f(paint, "scale").unwrap_or(1.0) as f32;
+                    (s, s, 0.0, 0.0)
+                }
+                _ => {
+                    let s = (w / iw).max(h / ih);
+                    (s, s, (w - iw * s) / 2.0, (h - ih * s) / 2.0)
+                }
+            };
+            let pat = Pattern::new(
+                Pixmap::as_ref(&pix),
+                if mode == "TILE" { SpreadMode::Repeat } else { SpreadMode::Pad },
+                FilterQuality::Bilinear,
+                f(paint, "opacity").unwrap_or(1.0) as f32,
+                Transform::from_row(sx, 0.0, 0.0, sy, tx, ty),
+            );
+            let mut pt = Paint::default();
+            pt.shader = pat;
+            pt.anti_alias = true;
+            // keep the image inside the shape
+            let mut m = shape_mask(pm, std::slice::from_ref(path), t, clip);
+            let _ = &mut m;
+            pm.fill_path(path, &pt, rule, t, Some(&m));
             return;
         }
         if let Some(p) = self.paint_for(paint, t, w, h, 1.0) {
@@ -377,6 +453,92 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    fn image(&mut self, paint: &V) -> Option<Rc<Pixmap>> {
+        let hash = paint.get("image")?.get("hash")?.bytes()?;
+        let key: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        if let Some(c) = self.images.get(&key) {
+            return c.clone();
+        }
+        let bytes = self.extra.iter().find(|(n, _)| n == &format!("images/{key}") || n.rsplit('/').next() == Some(key.as_str())).map(|(_, b)| b.as_slice());
+        let decoded = bytes.and_then(|b| image::load_from_memory(b).ok()).and_then(|img| {
+            let rgba = img.to_rgba8();
+            let mut pm = Pixmap::new(rgba.width(), rgba.height())?;
+            for (dst, src) in pm.pixels_mut().iter_mut().zip(rgba.pixels()) {
+                *dst = ColorU8::from_rgba(src[0], src[1], src[2], src[3]).premultiply();
+            }
+            Some(Rc::new(pm))
+        });
+        self.images.insert(key, decoded.clone());
+        decoded
+    }
+
+    fn inner_shadow(&mut self, e: &V, paths: &[Path], t: Transform, pm: &mut Pixmap, clip: Option<&Mask>) {
+        let off = e.get("offset");
+        let (dx, dy) = (off.and_then(|o| f(o, "x")).unwrap_or(0.0) as f32, off.and_then(|o| f(o, "y")).unwrap_or(0.0) as f32);
+        let sigma = f(e, "radius").unwrap_or(0.0) as f32 / 2.0 * t.sx.abs().max(t.kx.abs()).max(0.0001);
+        let mut layer = Pixmap::new(pm.width(), pm.height()).unwrap();
+        let mut p = Paint::default();
+        p.set_color(rgba(e.get("color").unwrap_or(&V::A(vec![])), 1.0));
+        layer.fill_rect(Rect::from_xywh(0.0, 0.0, pm.width() as f32, pm.height() as f32).unwrap(), &p, Transform::identity(), None);
+        let mut cut = Paint::default();
+        cut.blend_mode = BlendMode::Clear;
+        for path in paths {
+            layer.fill_path(path, &cut, FillRule::Winding, t.pre_translate(dx, dy), None);
+        }
+        box_blur(&mut layer, sigma);
+        let mask = shape_mask(pm, paths, t, clip);
+        pm.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), Some(&mask));
+    }
+
+    /// Boolean combination of the children of a BOOLEAN_OPERATION node, in the node's space.
+    fn bool_paths(&mut self, idx: usize) -> Option<Path> {
+        use geo::BooleanOps;
+        let tree = self.tree;
+        let v = tree.nodes[idx].v;
+        let op = v.get("booleanOperation").and_then(V::str).unwrap_or("UNION").to_string();
+        let mut acc: Option<geo::MultiPolygon<f64>> = None;
+        for &c in &tree.nodes[idx].children {
+            let cv = tree.nodes[c].v;
+            if matches!(cv.get("visible"), Some(V::Bool(false))) {
+                continue;
+            }
+            let ty = tree.ty(c);
+            let (w, h) = size(cv);
+            let child_paths: Vec<Path> = if ty == "BOOLEAN_OPERATION" { self.bool_paths(c).into_iter().collect() } else { self.shape_paths(cv, ty, w, h) };
+            let m = matrix(cv);
+            let mut mp = geo::MultiPolygon::new(vec![]);
+            for p in child_paths {
+                let Some(p) = p.transform(m) else { continue };
+                for ring in flatten(&p) {
+                    mp.0.push(geo::Polygon::new(geo::LineString::from(ring), vec![]));
+                }
+            }
+            acc = Some(match acc {
+                None => mp,
+                Some(a) => match op.as_str() {
+                    "SUBTRACT" => a.difference(&mp),
+                    "INTERSECT" => a.intersection(&mp),
+                    "XOR" => a.xor(&mp),
+                    _ => a.union(&mp),
+                },
+            });
+        }
+        let mut pb = PathBuilder::new();
+        for poly in acc?.0 {
+            for ring in std::iter::once(poly.exterior()).chain(poly.interiors()) {
+                for (i, c) in ring.coords().enumerate() {
+                    if i == 0 {
+                        pb.move_to(c.x as f32, c.y as f32);
+                    } else {
+                        pb.line_to(c.x as f32, c.y as f32);
+                    }
+                }
+                pb.close();
+            }
+        }
+        pb.finish()
+    }
+
     fn drop_shadow(&mut self, e: &V, paths: &[Path], t: Transform, pm: &mut Pixmap, clip: Option<&Mask>) {
         let off = e.get("offset");
         let (dx, dy) = (off.and_then(|o| f(o, "x")).unwrap_or(0.0) as f32, off.and_then(|o| f(o, "y")).unwrap_or(0.0) as f32);
@@ -387,7 +549,7 @@ impl<'a> Renderer<'a> {
         p.set_color(rgba(e.get("color").unwrap_or(&V::A(vec![])), 1.0));
         let spread = f(e, "spread").unwrap_or(0.0) as f32;
         for path in paths {
-            let tt = t.post_translate(dx, dy);
+            let tt = t.pre_translate(dx, dy);
             layer.fill_path(path, &p, FillRule::Winding, tt, None);
             if spread > 0.0 {
                 layer.stroke_path(path, &p, &Stroke { width: spread * 2.0, ..Default::default() }, tt, None);
@@ -603,6 +765,14 @@ impl<'a> Renderer<'a> {
                             if let Some(path) = pb.finish() {
                                 let gt = t.pre_concat(Transform::from_row(s, 0.0, 0.0, -s, x, baseline));
                                 for paint in &st.paints {
+                                    let solid;
+                                    let paint = if paint.get("type").and_then(V::str).map(|k| k.starts_with("GRADIENT")).unwrap_or(false) {
+                                        let c = paint.get("stops").and_then(|s| s.arr().first()).and_then(|s| s.get("color")).cloned().unwrap_or(V::A(vec![]));
+                                        solid = V::O(vec![("type", V::s("SOLID")), ("color", c), ("opacity", V::N(f(paint, "opacity").unwrap_or(1.0)))]);
+                                        &solid
+                                    } else {
+                                        paint
+                                    };
                                     if let Some(p) = self.paint_for(paint, t, w, h, 1.0) {
                                         pm.fill_path(&path, &p, FillRule::Winding, gt, clip);
                                     }
@@ -619,6 +789,70 @@ impl<'a> Renderer<'a> {
 }
 
 // ───────── geometry helpers ─────────
+
+fn shape_mask(pm: &Pixmap, paths: &[Path], t: Transform, clip: Option<&Mask>) -> Mask {
+    let mut m = Mask::new(pm.width(), pm.height()).unwrap();
+    for p in paths {
+        m.fill_path(p, FillRule::Winding, true, t);
+    }
+    if let Some(c) = clip {
+        for (d, s) in m.data_mut().iter_mut().zip(c.data()) {
+            *d = ((*d as u16 * *s as u16) / 255) as u8;
+        }
+    }
+    m
+}
+
+/// Flattens a path into closed polylines (curves subdivided).
+fn flatten(p: &Path) -> Vec<Vec<(f64, f64)>> {
+    let mut rings: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut cur: Vec<(f64, f64)> = Vec::new();
+    let mut last = (0.0f64, 0.0f64);
+    let flush = |rings: &mut Vec<Vec<(f64, f64)>>, cur: &mut Vec<(f64, f64)>| {
+        if cur.len() >= 3 {
+            let f = cur[0];
+            cur.push(f);
+            rings.push(std::mem::take(cur));
+        } else {
+            cur.clear();
+        }
+    };
+    for seg in p.segments() {
+        match seg {
+            PathSegment::MoveTo(a) => {
+                flush(&mut rings, &mut cur);
+                last = (a.x as f64, a.y as f64);
+                cur.push(last);
+            }
+            PathSegment::LineTo(a) => {
+                last = (a.x as f64, a.y as f64);
+                cur.push(last);
+            }
+            PathSegment::QuadTo(c, a) => {
+                let (p0, c1, p1) = (last, (c.x as f64, c.y as f64), (a.x as f64, a.y as f64));
+                for i in 1..=12 {
+                    let t = i as f64 / 12.0;
+                    let u = 1.0 - t;
+                    cur.push((u * u * p0.0 + 2.0 * u * t * c1.0 + t * t * p1.0, u * u * p0.1 + 2.0 * u * t * c1.1 + t * t * p1.1));
+                }
+                last = p1;
+            }
+            PathSegment::CubicTo(c1, c2, a) => {
+                let (p0, q1, q2, p1) = (last, (c1.x as f64, c1.y as f64), (c2.x as f64, c2.y as f64), (a.x as f64, a.y as f64));
+                for i in 1..=16 {
+                    let t = i as f64 / 16.0;
+                    let u = 1.0 - t;
+                    let b = |a: f64, b: f64, c: f64, d: f64| u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d;
+                    cur.push((b(p0.0, q1.0, q2.0, p1.0), b(p0.1, q1.1, q2.1, p1.1)));
+                }
+                last = p1;
+            }
+            PathSegment::Close => flush(&mut rings, &mut cur),
+        }
+    }
+    flush(&mut rings, &mut cur);
+    rings
+}
 
 fn rounded_rect(w: f32, h: f32, tl: f32, tr: f32, br: f32, bl: f32) -> Option<Path> {
     let lim = (w.min(h) / 2.0).max(0.0);
@@ -693,7 +927,7 @@ fn network_path(b: &[u8], sx: f32, sy: f32, regions: bool) -> Option<Path> {
         p += 28;
     }
     let mut pb = PathBuilder::new();
-    let mut seg_to = |pb: &mut PathBuilder, i: usize, move_first: bool| -> Option<()> {
+    let seg_to = |pb: &mut PathBuilder, i: usize, move_first: bool| -> Option<()> {
         let (s, ts, e, te) = *segs.get(i)?;
         let (a, z) = (*verts.get(s)?, *verts.get(e)?);
         if move_first {
@@ -736,7 +970,7 @@ fn box_blur(pm: &mut Pixmap, sigma: f32) {
     if sigma < 0.5 {
         return;
     }
-    let r = ((sigma * 1.88).round() as i32).max(1);
+    let r = (sigma.round() as i32).max(1);
     let (w, h) = (pm.width() as i32, pm.height() as i32);
     let data = pm.data_mut();
     let mut tmp = vec![0u8; data.len()];
