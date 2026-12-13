@@ -1,0 +1,20 @@
+[package]
+name = "openpencil-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Small Rust CLI for inspecting, splitting and rendering Figma .fig files"
+license = "MIT"
+
+[[bin]]
+name = "openpencil-rs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+fig-kiwi = { path = "../fig-kiwi" }
+fontdb = "0.24"
+geo = "0.34.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+tiny-skia = "0.12"
+ttf-parser = "0.25"
