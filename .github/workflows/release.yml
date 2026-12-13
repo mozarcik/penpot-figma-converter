@@ -1,0 +1,58 @@
+name: Release
+
+# Utwórz tag, np. `git tag v0.1.0 && git push origin v0.1.0` (albo tag przy tworzeniu Release
+# na GitHubie) - workflow zbuduje binarki na Linuksa i dołączy je do wydania.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Istniejący tag do zbudowania (np. v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04   # starszy glibc => binarki działają na większości dystrybucji
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace --release
+
+      - name: Build
+        run: cargo build --workspace --release
+
+      - name: Package
+        id: pkg
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          NAME="penpot-figma-tools-${TAG}-linux-x86_64"
+          mkdir "$NAME"
+          cp target/release/penpot2fig target/release/openpencil-rs README.md "$NAME"/
+          tar czf "$NAME.tar.gz" "$NAME"
+          sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+          # też same binarki, do pobrania bez rozpakowywania
+          cp target/release/penpot2fig "penpot2fig-${TAG}-linux-x86_64"
+          cp target/release/openpencil-rs "openpencil-rs-${TAG}-linux-x86_64"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.pkg.outputs.tag }}"
+          FILES=("${{ steps.pkg.outputs.name }}.tar.gz" "${{ steps.pkg.outputs.name }}.tar.gz.sha256" "penpot2fig-${TAG}-linux-x86_64" "openpencil-rs-${TAG}-linux-x86_64")
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+          else
+            gh release create "$TAG" "${FILES[@]}" --title "$TAG" --generate-notes
+          fi

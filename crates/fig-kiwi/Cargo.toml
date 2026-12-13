@@ -1,0 +1,12 @@
+[package]
+name = "fig-kiwi"
+version = "0.1.0"
+edition = "2021"
+description = "Reader/writer for Figma .fig files (Kiwi + fig-kiwi container)"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+flate2 = "1"
+ruzstd = "0.9"
+zip = { version = "2", default-features = false, features = ["deflate"] }

@@ -1,4 +1,8 @@
-# penpot2fig
+# penpot-figma-tools
+
+Workspace Rust z dwoma programami: **penpot2fig** (konwerter) i **openpencil-rs** (mały CLI do plików `.fig`, patrz niżej).
+
+## penpot2fig
 
 Konwerter plików **Penpot** (`.penpot`) do **Figma** (`.fig`), napisany w Rust. Działa w CLI, bez zależności od Penpota ani Figmy.
 
@@ -23,6 +27,31 @@ Nieobsługiwane (z ostrzeżeniem na stderr): wypełnienia obrazem (szary placeho
 
 - Penpot trzyma dzieci layoutu flex `row`/`column` w odwrotnej kolejności - konwerter to odwraca.
 - Fonty nie są osadzane (jak w Figmie): render zależy od zainstalowanych fontów.
+
+## openpencil-rs
+
+Minimalny odpowiednik CLI OpenPencil napisany w Rust (nie jest to pełny port edytora - tylko wycinek):
+
+```sh
+openpencil-rs info Design.fig                       # strony, liczba węzłów, fonty
+openpencil-rs pages Design.fig
+openpencil-rs tree Design.fig --page HTTP --depth 1
+openpencil-rs split Design.fig --page Ustawienia --by ciemny,jasny -o Ustawienia.fig
+openpencil-rs export Design.fig --node 1:10424 -s 2 -o ramka.png
+openpencil-rs export Design.fig --page "Neruvik IDE" -o strona.png
+```
+
+`split` tworzy po jednej nowej stronie na każdy sufiks nazwy ramki (`Ustawienia – ciemny`, `Ustawienia – jasny`). Render PNG (tiny-skia) obsługuje prostokąty, elipsy, wektory, gradienty, obrysy, cienie, przycinanie ramek i tekst (fonty systemowe). Nie obsługuje obrazów, blura, wewnętrznych cieni ani operacji boolowskich.
+
+## Wydania (Linux)
+
+Wydanie buduje workflow `.github/workflows/release.yml`:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+Po kilku minutach w *Releases* pojawi się archiwum `penpot-figma-tools-v0.1.0-linux-x86_64.tar.gz` (z sumą SHA-256) oraz osobne binarki `penpot2fig-...` i `openpencil-rs-...`. Po pobraniu: `chmod +x penpot2fig-* && ./penpot2fig-* Design.penpot -o Design.fig`.
 
 ## Weryfikacja
 
