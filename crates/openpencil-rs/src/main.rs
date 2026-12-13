@@ -1,7 +1,9 @@
+mod comp;
 mod doc;
 mod edit;
 mod inspect;
 mod render;
+mod vars;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -107,6 +109,9 @@ enum Cmd {
         /// Background color for JPG / page exports, e.g. #ffffff (JPG default: white)
         #[arg(long)]
         background: Option<String>,
+        /// Variable mode selection, `Collection=Mode` (repeatable)
+        #[arg(long = "mode")]
+        modes: Vec<String>,
         #[arg(short, long)]
         output: PathBuf,
     },
@@ -121,6 +126,9 @@ enum Cmd {
         format: String,
         #[arg(short, long, default_value_t = 90)]
         quality: u8,
+        /// Variable mode selection, `Collection=Mode` (repeatable)
+        #[arg(long = "mode")]
+        modes: Vec<String>,
         #[arg(short, long)]
         output_dir: PathBuf,
     },
@@ -193,6 +201,153 @@ enum Cmd {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// List components, variant sets and instance counts
+    Components {
+        file: PathBuf,
+    },
+    /// Turn a frame into a component
+    ComponentCreate {
+        file: PathBuf,
+        id: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Combine components into a variant set (names like `State=Default`)
+    VariantSet {
+        file: PathBuf,
+        #[arg(long)]
+        name: String,
+        /// Use the component names as values of this property (when names are not `Prop=Value`)
+        #[arg(long)]
+        property: Option<String>,
+        /// Component ids (at least two)
+        ids: Vec<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Create an instance of a component
+    Instance {
+        file: PathBuf,
+        component: String,
+        #[arg(long)]
+        parent: String,
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+        x: f64,
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+        y: f64,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Override properties of a node inside an instance (node id as inside the component; nested: a:b/c:d)
+    InstanceOverride {
+        file: PathBuf,
+        instance: String,
+        node: String,
+        /// key=value pairs like in `set` (text, textColor, fill, visible, opacity, ...)
+        props: Vec<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Switch an instance to another variant, e.g. State=Hover
+    InstanceVariant {
+        file: PathBuf,
+        instance: String,
+        props: Vec<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Point an instance at a different component
+    InstanceSwap {
+        file: PathBuf,
+        instance: String,
+        component: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Detach an instance: it becomes a plain frame with its own copy of the content
+    Detach {
+        file: PathBuf,
+        instance: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// List variable collections, modes and values (optionally as CSS custom properties)
+    Variables {
+        file: PathBuf,
+        #[arg(long)]
+        css: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a variable collection with modes
+    VarCollectionAdd {
+        file: PathBuf,
+        name: String,
+        /// Comma separated mode names (default: one mode "Mode 1")
+        #[arg(long, value_delimiter = ',')]
+        modes: Vec<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Create a variable: COLOR, FLOAT, STRING or BOOLEAN
+    VarAdd {
+        file: PathBuf,
+        #[arg(long)]
+        collection: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long = "type")]
+        ty: String,
+        /// `Mode=value` (repeatable) or a bare value for all modes; `{other/var}` makes an alias
+        #[arg(long = "value")]
+        values: Vec<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Change a variable's value(s)
+    VarSet {
+        file: PathBuf,
+        variable: String,
+        /// `Mode=value` pairs or a bare value for all modes
+        values: Vec<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Delete a variable (bindings to it are removed)
+    VarDelete {
+        file: PathBuf,
+        variable: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Bind a node property to a variable
+    VarBind {
+        file: PathBuf,
+        node: String,
+        /// fill, fill[1], stroke, cornerRadius, opacity, strokeWeight, fontSize, width, height, gap, visible, text, ...
+        field: String,
+        variable: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Remove a variable binding
+    VarUnbind {
+        file: PathBuf,
+        node: String,
+        field: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Pin the variable modes of a node and its subtree, e.g. Colors=Dark (no pairs = clear)
+    VarMode {
+        file: PathBuf,
+        node: String,
+        pairs: Vec<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Add a page
     PageAdd {
         file: PathBuf,
@@ -240,6 +395,15 @@ fn font_installed(db: &fontdb::Database, fam: &str) -> bool {
 }
 
 fn main() -> Result<()> {
+    // quiet exit when the reader closes the pipe (e.g. `openpencil-rs tree f.fig | head`)
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info.to_string();
+        if msg.contains("Broken pipe") {
+            std::process::exit(0);
+        }
+        default_hook(info);
+    }));
     match Cli::parse().cmd {
         Cmd::Info { file } => {
             let d = load(&file)?;
@@ -434,7 +598,7 @@ fn main() -> Result<()> {
             }
             println!("written {}", output.display());
         }
-        Cmd::Export { file, page, node, scale, format, quality, background, output } => {
+        Cmd::Export { file, page, node, scale, format, quality, background, modes, output } => {
             let d = load(&file)?;
             let t = Tree::build(&d);
             let fmt = detect_format(format.as_deref(), &output)?;
@@ -456,12 +620,13 @@ fn main() -> Result<()> {
                 None => page_bg.map(|c| (f(&c, "r").unwrap_or(1.0) as f32, f(&c, "g").unwrap_or(1.0) as f32, f(&c, "b").unwrap_or(1.0) as f32, 1.0)),
             };
             let mut r = render::Renderer::new(&t, d.blobs(), &d.extra);
+            r.modes = r.model.parse_modes(&modes)?;
             render_to_file(&mut r, target, parent_t, scale, &fmt, quality, bg, &output)?;
             for w in &r.warnings {
                 eprintln!("warning: {w}");
             }
         }
-        Cmd::ExportAll { file, page, scale, format, quality, output_dir } => {
+        Cmd::ExportAll { file, page, scale, format, quality, modes, output_dir } => {
             let d = load(&file)?;
             let t = Tree::build(&d);
             std::fs::create_dir_all(&output_dir)?;
@@ -471,6 +636,7 @@ fn main() -> Result<()> {
                 None => t.pages(),
             };
             let mut r = render::Renderer::new(&t, d.blobs(), &d.extra);
+            r.modes = r.model.parse_modes(&modes)?;
             let mut used: HashMap<String, usize> = HashMap::new();
             let mut n = 0;
             for p in pages {
@@ -527,6 +693,108 @@ fn main() -> Result<()> {
         Cmd::Move { file, id, to, index, output } => {
             let mut d = load(&file)?;
             edit::move_node(edit::nodes(&mut d)?, gid(&id)?, gid(&to)?, index)?;
+            save(&d, &file, &output)?;
+        }
+        Cmd::Components { file } => {
+            let d = load(&file)?;
+            let (sets, comps) = comp::list(d.node_changes());
+            for st in &sets {
+                println!("set {}  \"{}\"  {}", fmt_guid(st.guid), st.name, st.props.iter().map(|(k, v)| format!("{k}: {}", v.join(" | "))).collect::<Vec<_>>().join("; "));
+                for c in comps.iter().filter(|c| c.set == Some(st.guid)) {
+                    println!("  variant {}  {}  ({} instances)", fmt_guid(c.guid), c.props.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", "), c.instances);
+                }
+            }
+            for c in comps.iter().filter(|c| c.set.is_none()) {
+                println!("component {}  \"{}\"  ({} instances)", fmt_guid(c.guid), c.name, c.instances);
+            }
+            println!("\n{} set(s), {} component(s)", sets.len(), comps.len());
+        }
+        Cmd::ComponentCreate { file, id, output } => {
+            let mut d = load(&file)?;
+            comp::create_component(edit::nodes(&mut d)?, gid(&id)?)?;
+            save(&d, &file, &output)?;
+        }
+        Cmd::VariantSet { file, name, property, ids, output } => {
+            let mut d = load(&file)?;
+            let gs: Vec<Guid> = ids.iter().map(|s| gid(s)).collect::<Result<_>>()?;
+            let g = comp::create_variant_set(edit::nodes(&mut d)?, &name, &gs, property.as_deref())?;
+            save(&d, &file, &output)?;
+            println!("created {}", fmt_guid(g));
+        }
+        Cmd::Instance { file, component, parent, x, y, name, output } => {
+            let mut d = load(&file)?;
+            let g = comp::create_instance(edit::nodes(&mut d)?, gid(&component)?, gid(&parent)?, x, y, name.as_deref())?;
+            save(&d, &file, &output)?;
+            println!("created {}", fmt_guid(g));
+        }
+        Cmd::InstanceOverride { file, instance, node, props, output } => {
+            if props.is_empty() {
+                bail!("give at least one key=value");
+            }
+            let mut d = load(&file)?;
+            comp::set_override(edit::nodes(&mut d)?, gid(&instance)?, &comp::parse_path(&node)?, &props)?;
+            save(&d, &file, &output)?;
+        }
+        Cmd::InstanceVariant { file, instance, props, output } => {
+            let mut d = load(&file)?;
+            let t = comp::set_variant(edit::nodes(&mut d)?, gid(&instance)?, &props)?;
+            save(&d, &file, &output)?;
+            println!("now uses {}", fmt_guid(t));
+        }
+        Cmd::InstanceSwap { file, instance, component, output } => {
+            let mut d = load(&file)?;
+            comp::swap(edit::nodes(&mut d)?, gid(&instance)?, gid(&component)?)?;
+            save(&d, &file, &output)?;
+        }
+        Cmd::Detach { file, instance, output } => {
+            let mut d = load(&file)?;
+            let n = comp::detach(edit::nodes(&mut d)?, gid(&instance)?)?;
+            save(&d, &file, &output)?;
+            println!("detached ({n} node(s) copied)");
+        }
+        Cmd::Variables { file, css, json } => {
+            let d = load(&file)?;
+            let model = vars::Model::from_nodes(d.node_changes());
+            print_variables(&model, css, json);
+        }
+        Cmd::VarCollectionAdd { file, name, modes, output } => {
+            let mut d = load(&file)?;
+            let g = vars::add_collection(edit::nodes(&mut d)?, &name, &modes)?;
+            save(&d, &file, &output)?;
+            println!("created {}", fmt_guid(g));
+        }
+        Cmd::VarAdd { file, collection, name, ty, values, output } => {
+            let mut d = load(&file)?;
+            let g = vars::add_variable(edit::nodes(&mut d)?, &collection, &name, &ty, &values)?;
+            save(&d, &file, &output)?;
+            println!("created {}", fmt_guid(g));
+        }
+        Cmd::VarSet { file, variable, values, output } => {
+            if values.is_empty() {
+                bail!("give a value or Mode=value pairs");
+            }
+            let mut d = load(&file)?;
+            vars::set_variable(edit::nodes(&mut d)?, &variable, &values)?;
+            save(&d, &file, &output)?;
+        }
+        Cmd::VarDelete { file, variable, output } => {
+            let mut d = load(&file)?;
+            vars::delete_variable(edit::nodes(&mut d)?, &variable)?;
+            save(&d, &file, &output)?;
+        }
+        Cmd::VarBind { file, node, field, variable, output } => {
+            let mut d = load(&file)?;
+            vars::bind(edit::nodes(&mut d)?, gid(&node)?, &field, &variable)?;
+            save(&d, &file, &output)?;
+        }
+        Cmd::VarUnbind { file, node, field, output } => {
+            let mut d = load(&file)?;
+            vars::unbind(edit::nodes(&mut d)?, gid(&node)?, &field)?;
+            save(&d, &file, &output)?;
+        }
+        Cmd::VarMode { file, node, pairs, output } => {
+            let mut d = load(&file)?;
+            vars::set_node_modes(edit::nodes(&mut d)?, gid(&node)?, &pairs)?;
             save(&d, &file, &output)?;
         }
         Cmd::PageAdd { file, name, output } => {
@@ -669,4 +937,85 @@ fn split(d: &container::FigDoc, page: &str, by: &[String], keep_others: bool) ->
         out.push(v);
     }
     Ok(out)
+}
+
+fn css_name(set: &str, name: &str, multi: bool) -> String {
+    let clean = |s: &str| s.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect::<String>().replace("--", "-").trim_matches('-').to_string();
+    if multi {
+        format!("--{}-{}", clean(set), clean(name))
+    } else {
+        format!("--{}", clean(name))
+    }
+}
+
+fn print_variables(model: &vars::Model, css: bool, json: bool) {
+    if json {
+        let mut out = String::from("[");
+        for (i, s) in model.sets.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("{{\"collection\":{:?},\"modes\":[{}],\"variables\":[", s.name, s.modes.iter().map(|m| format!("{:?}", m.1)).collect::<Vec<_>>().join(",")));
+            let vs: Vec<String> = model
+                .vars
+                .iter()
+                .filter(|v| v.set == s.guid)
+                .map(|v| {
+                    let vals: Vec<String> = s
+                        .modes
+                        .iter()
+                        .map(|(mg, mn)| {
+                            let r = model.resolve(v.guid, &[(s.guid, *mg)].into_iter().collect());
+                            format!("{:?}:{:?}", mn, r.map(|x| vars::fmt_val(&x)).unwrap_or_default())
+                        })
+                        .collect();
+                    format!("{{\"name\":{:?},\"type\":{:?},\"values\":{{{}}}}}", v.name, v.ty, vals.join(","))
+                })
+                .collect();
+            out.push_str(&vs.join(","));
+            out.push_str("]}");
+        }
+        out.push(']');
+        println!("{out}");
+        return;
+    }
+    let multi = model.sets.len() > 1;
+    if css {
+        for s in &model.sets {
+            for (k, (mg, mn)) in s.modes.iter().enumerate() {
+                let sel = if k == 0 { ":root".to_string() } else { format!("[data-{}=\"{}\"]", css_name(&s.name, "x", false).trim_start_matches('-').trim_end_matches("-x"), mn) };
+                println!("{sel} {{");
+                let modes: vars::Modes = [(s.guid, *mg)].into_iter().collect();
+                for v in model.vars.iter().filter(|v| v.set == s.guid) {
+                    let own = v.values.iter().find(|(m, _)| m == mg).map(|x| &x.1);
+                    let text = match own {
+                        Some(vars::Val::Alias(a)) => model.var(*a).map(|t| format!("var({})", css_name(&model.set(t.set).map(|x| x.name.clone()).unwrap_or_default(), &t.name, multi))).unwrap_or_default(),
+                        _ => match model.resolve(v.guid, &modes) {
+                            Some(vars::Val::Float(x)) => format!("{}px", vars::fmt_val(&vars::Val::Float(x))),
+                            Some(x) => vars::fmt_val(&x),
+                            None => continue,
+                        },
+                    };
+                    println!("  {}: {};", css_name(&s.name, &v.name, multi), text);
+                }
+                println!("}}");
+            }
+        }
+        return;
+    }
+    for s in &model.sets {
+        println!("{}  ({})  modes: {}", s.name, fmt_guid(s.guid), s.modes.iter().map(|m| m.1.as_str()).collect::<Vec<_>>().join(", "));
+        for v in model.vars.iter().filter(|v| v.set == s.guid) {
+            let vals: Vec<String> = s
+                .modes
+                .iter()
+                .map(|(mg, mn)| {
+                    let own = v.values.iter().find(|(m, _)| m == mg).map(|x| vars::fmt_val(&x.1)).unwrap_or("-".into());
+                    format!("{mn}={own}")
+                })
+                .collect();
+            println!("  {}  {:<28} {:<8} {}", fmt_guid(v.guid), v.name, v.ty, vals.join("  "));
+        }
+    }
+    println!("\n{} collection(s), {} variable(s)", model.sets.len(), model.vars.len());
 }

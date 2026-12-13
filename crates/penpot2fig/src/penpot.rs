@@ -24,10 +24,19 @@ pub struct Page {
 pub struct Project {
     pub name: String,
     pub pages: Vec<Page>,
+    /// component id -> definition (`files/<id>/components/<cid>.json`)
+    pub components: HashMap<String, Value>,
+    /// library colors
+    pub colors: Vec<Value>,
+    /// design tokens (DTCG json), when present
+    pub tokens: Option<Value>,
 }
 
 #[derive(Default)]
 struct RawFile {
+    components: HashMap<String, Value>,
+    colors: Vec<Value>,
+    tokens: Option<Value>,
     meta: Option<Value>,
     pages: HashMap<String, RawPage>,
 }
@@ -71,7 +80,13 @@ pub fn load(path: &Path) -> Result<Project> {
 
     let mut name = String::from("Penpot");
     let mut pages = Vec::new();
+    let (mut components, mut colors, mut tokens) = (HashMap::new(), Vec::new(), None);
     for (_, file) in files {
+        components.extend(file.components);
+        colors.extend(file.colors);
+        if file.tokens.is_some() {
+            tokens = file.tokens;
+        }
         if let Some(n) = file.meta.as_ref().and_then(|m| m["name"].as_str()) {
             name = n.to_string();
         }
@@ -89,18 +104,37 @@ pub fn load(path: &Path) -> Result<Project> {
         bail!("no pages found in {} - is this a Penpot export?", path.display());
     }
     pages.sort_by_key(|p| p.index);
-    Ok(Project { name, pages })
+    colors.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(Project { name, pages, components, colors, tokens })
 }
 
 fn ingest(files: &mut HashMap<String, RawFile>, rel: &str, data: &[u8]) -> Result<()> {
     let parts: Vec<&str> = rel.split('/').collect();
     // find "files" component (archives may carry a top-level folder)
-    let Some(at) = parts.iter().position(|p| *p == "files") else { return Ok(()) };
+    let Some(at) = parts.iter().position(|p| *p == "files") else {
+        // a tokens document outside the files folder (design tokens export)
+        if parts.last().is_some_and(|f| f.eq_ignore_ascii_case("tokens.json")) {
+            if let Ok(v) = serde_json::from_slice::<Value>(data) {
+                files.entry("~tokens".into()).or_default().tokens = Some(v);
+            }
+        }
+        return Ok(());
+    };
     let rest = &parts[at + 1..];
     let parse = |d: &[u8]| -> Result<Value> {
         serde_json::from_slice(d).with_context(|| format!("invalid JSON in {rel}"))
     };
     match rest {
+        [fid, "tokens.json"] => {
+            files.entry((*fid).into()).or_default().tokens = Some(parse(data)?);
+        }
+        [fid, "components", c] if c.ends_with(".json") => {
+            let cid = c.trim_end_matches(".json").to_string();
+            files.entry((*fid).into()).or_default().components.insert(cid, parse(data)?);
+        }
+        [fid, "colors", c] if c.ends_with(".json") => {
+            files.entry((*fid).into()).or_default().colors.push(parse(data)?);
+        }
         [f] if f.ends_with(".json") => {
             files.entry(f.trim_end_matches(".json").into()).or_default().meta = Some(parse(data)?);
         }

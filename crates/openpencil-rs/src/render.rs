@@ -1,6 +1,7 @@
 //! Software renderer for a subset of the Figma scene graph (tiny-skia based).
 
-use crate::doc::{f, Tree};
+use crate::doc::{f, guid_of, Guid, Tree};
+use crate::vars::{self, Modes};
 use fig_kiwi::V;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -11,6 +12,12 @@ pub struct Renderer<'a> {
     pub blobs: Vec<&'a [u8]>,
     db: fontdb::Database,
     font_cache: HashMap<fontdb::ID, Vec<u8>>,
+    pub model: vars::Model,
+    pub modes: Modes,
+    ovr: HashMap<Vec<Guid>, &'a V>,
+    path: Vec<Guid>,
+    symbol_ctx: bool,
+    depth: u32,
     extra: &'a [(String, Vec<u8>)],
     images: HashMap<String, Option<Rc<Pixmap>>>,
     pub warnings: Vec<String>,
@@ -69,7 +76,7 @@ impl<'a> Renderer<'a> {
     pub fn new(tree: &'a Tree<'a>, blobs: Vec<&'a [u8]>, extra: &'a [(String, Vec<u8>)]) -> Self {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
-        Renderer { tree, blobs, db, font_cache: HashMap::new(), extra, images: HashMap::new(), warnings: vec![] }
+        Renderer { tree, blobs, model: vars::Model::from_nodes(tree.nodes.iter().map(|n| n.v)), modes: Modes::new(), ovr: HashMap::new(), path: vec![], symbol_ctx: false, depth: 0, db, font_cache: HashMap::new(), extra, images: HashMap::new(), warnings: vec![] }
     }
 
     fn warn(&mut self, m: &str) {
@@ -108,10 +115,25 @@ impl<'a> Renderer<'a> {
 
     pub fn draw(&mut self, idx: usize, parent: Transform, pm: &mut Pixmap, clip: Option<&Mask>) {
         let tree = self.tree;
-        let v = tree.nodes[idx].v;
+        if self.depth > 40 {
+            self.warn("component nesting too deep (possible cycle)");
+            return;
+        }
+        let orig = tree.nodes[idx].v;
+        let eff = self.effective(orig);
+        let v: &V = eff.as_ref().unwrap_or(orig);
         if v.get("visible").and_then(|x| if let V::Bool(b) = x { Some(*b) } else { None }) == Some(false) {
             return;
         }
+        let pinned = vars::node_modes(v);
+        let saved_modes = if pinned.is_empty() {
+            None
+        } else {
+            let old = self.modes.clone();
+            self.modes.extend(pinned);
+            Some(old)
+        };
+        self.depth += 1;
         let ty = tree.ty(idx);
         let t = if ty == "CANVAS" { parent } else { parent.pre_concat(matrix(v)) };
         let opacity = f(v, "opacity").unwrap_or(1.0) as f32;
@@ -125,19 +147,45 @@ impl<'a> Renderer<'a> {
             .fold(0.0f64, f64::max) as f32;
         if opacity < 0.999 || blur > 0.0 {
             let mut layer = Pixmap::new(pm.width(), pm.height()).unwrap();
-            self.draw_inner(idx, t, &mut layer, clip);
+            self.draw_inner(idx, v, t, &mut layer, clip);
             if blur > 0.0 {
                 box_blur(&mut layer, blur / 2.0 * t.sx.abs().max(t.kx.abs()).max(0.0001));
             }
             pm.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint { opacity, ..Default::default() }, Transform::identity(), None);
         } else {
-            self.draw_inner(idx, t, pm, clip);
+            self.draw_inner(idx, v, t, pm, clip);
+        }
+        self.depth -= 1;
+        if let Some(m) = saved_modes {
+            self.modes = m;
         }
     }
 
-    fn draw_inner(&mut self, idx: usize, t: Transform, pm: &mut Pixmap, clip: Option<&Mask>) {
+    /// The node with instance overrides and variable bindings applied (None = unchanged).
+    fn effective(&self, orig: &'a V) -> Option<V> {
+        let mut cur: Option<V> = None;
+        if self.symbol_ctx && !self.ovr.is_empty() {
+            if let Some(o) = self.ovr.get(&self.path) {
+                let mut c = orig.clone();
+                if let V::O(items) = o {
+                    for (k, val) in items {
+                        if !matches!(*k, "guidPath" | "guid" | "parentIndex" | "phase" | "type") {
+                            c.set(k, val.clone());
+                        }
+                    }
+                }
+                cur = Some(c);
+            }
+        }
+        let base = cur.as_ref().unwrap_or(orig);
+        if let Some(a) = vars::apply(&self.model, &self.modes, base) {
+            cur = Some(a);
+        }
+        cur
+    }
+
+    fn draw_inner(&mut self, idx: usize, v: &V, t: Transform, pm: &mut Pixmap, clip: Option<&Mask>) {
         let tree = self.tree;
-        let v = tree.nodes[idx].v;
         let ty = tree.ty(idx);
         let (w, h) = size(v);
 
@@ -210,8 +258,36 @@ impl<'a> Renderer<'a> {
             return;
         }
         let clip_ref = new_clip.as_ref().or(clip);
-        for &c in &tree.nodes[idx].children {
+        // an instance without stored children is drawn from its component
+        let mut kids: Vec<usize> = tree.nodes[idx].children.clone();
+        let mut entered: Option<(HashMap<Vec<Guid>, &V>, Vec<Guid>, bool)> = None;
+        if ty == "INSTANCE" && kids.is_empty() {
+            let sd = tree.nodes[idx].v.get("symbolData");
+            if let Some(sym) = sd.and_then(|d| d.get("symbolID")).and_then(guid_of).and_then(|g| tree.index.get(&g).copied()) {
+                kids = tree.nodes[sym].children.clone();
+                let mut map: HashMap<Vec<Guid>, &V> = HashMap::new();
+                for o in sd.and_then(|d| d.get("symbolOverrides")).map(|a| a.arr()).unwrap_or(&[]) {
+                    let p: Vec<Guid> = o.get("guidPath").and_then(|p| p.get("guids")).map(|a| a.arr().iter().filter_map(guid_of).collect()).unwrap_or_default();
+                    if !p.is_empty() {
+                        map.insert(p, o);
+                    }
+                }
+                entered = Some((std::mem::replace(&mut self.ovr, map), std::mem::take(&mut self.path), std::mem::replace(&mut self.symbol_ctx, true)));
+            }
+        }
+        for c in kids {
+            if self.symbol_ctx {
+                self.path.push(tree.nodes[c].guid);
+            }
             self.draw(c, t, pm, clip_ref);
+            if self.symbol_ctx {
+                self.path.pop();
+            }
+        }
+        if let Some((o, p, c)) = entered {
+            self.ovr = o;
+            self.path = p;
+            self.symbol_ctx = c;
         }
     }
 

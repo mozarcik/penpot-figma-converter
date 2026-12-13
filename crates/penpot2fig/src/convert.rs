@@ -2,6 +2,8 @@
 
 use fig_kiwi::V;
 use crate::penpot::{Page, Project, ROOT_ID};
+use crate::tokens::{self, Collection, TokVal};
+use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -555,7 +557,23 @@ fn network_blob(net: &Network) -> Vec<u8> {
 
 // ───────────────────────────── converter ─────────────────────────────
 
+#[derive(Default)]
+struct Shared {
+    ids: HashMap<String, u32>,
+    /// normalized variable name -> (guid, resolved type)
+    vars: HashMap<String, (u32, &'static str)>,
+    /// library color id -> variable name
+    color_vars: HashMap<String, String>,
+    existing: HashSet<String>,
+    prop_next: u32,
+    /// variant container shape id -> (property name, propDef local id)
+    variant_defs: HashMap<String, Vec<(String, u32)>>,
+}
+
 struct Conv<'a> {
+    comps: &'a HashMap<String, Value>,
+    sh: Shared,
+    variant_ctx: Option<String>,
     page: &'a Page,
     next: u32,
     nodes: Vec<V>,
@@ -580,6 +598,28 @@ pub fn convert(project: &Project) -> Output {
         ("documentColorProfile", e("SRGB")),
     ]));
     let mut next = 1u32;
+    let mut sh = Shared::default();
+    for p in &project.pages {
+        sh.existing.extend(p.objects.keys().cloned());
+    }
+    let mut var_nodes: Vec<V> = Vec::new();
+    {
+        let mut colls: Vec<Collection> = Vec::new();
+        if let Some(t) = &project.tokens {
+            let mut w = |m: String| *warnings.entry(m).or_default() += 1;
+            if let Some(c) = tokens::from_dtcg(t, &mut w) {
+                colls.push(c);
+            }
+        }
+        if let Some((c, by_id)) = tokens::from_library_colors(&project.colors) {
+            sh.color_vars = by_id;
+            colls.push(c);
+        }
+        if !colls.is_empty() {
+            emit_variables(&colls, &mut next, &mut sh, &mut var_nodes, &mut warnings);
+            *stats.entry("variables").or_default() += colls.iter().map(|c| c.vars.len()).sum::<usize>();
+        }
+    }
     for page in &project.pages {
         let canvas = next;
         next += 1;
@@ -603,20 +643,270 @@ pub fn convert(project: &Project) -> Output {
             ("backgroundEnabled", V::Bool(true)),
             ("pageType", e("DESIGN")),
         ]));
-        let mut c = Conv { page, next, nodes, blobs, warnings, stats };
+        let mut c = Conv { comps: &project.components, sh: std::mem::take(&mut sh), variant_ctx: None, page, next, nodes, blobs, warnings, stats };
         if let Some(root) = page.objects.get(ROOT_ID) {
             c.children(root, canvas, M::ID, None);
         }
         next = c.next;
+        sh = std::mem::take(&mut c.sh);
         nodes = c.nodes;
         blobs = c.blobs;
         warnings = c.warnings;
         stats = c.stats;
     }
+    nodes.extend(var_nodes);
     Output { nodes, blobs, warnings, stats }
 }
 
+fn prop_mut<'p>(p: &'p mut Props, key: &str) -> Option<&'p mut V> {
+    p.iter_mut().find(|(k, _)| *k == key).map(|(_, v)| v)
+}
+
+fn alias_data(g: u32, rt: &str) -> V {
+    V::O(vec![("value", V::O(vec![("alias", V::O(vec![("guid", guid(g))]))])), ("dataType", e("ALIAS")), ("resolvedDataType", e(rt))])
+}
+
+fn emit_variables(colls: &[Collection], next: &mut u32, sh: &mut Shared, out: &mut Vec<V>, warnings: &mut BTreeMap<String, usize>) {
+    // internal canvas holding the variable nodes
+    let canvas = *next;
+    *next += 1;
+    out.push(V::O(vec![
+        ("guid", guid(canvas)),
+        ("phase", e("CREATED")),
+        ("parentIndex", V::O(vec![("guid", V::O(vec![("sessionID", n(0.0)), ("localID", n(0.0))])), ("position", V::s("~"))])),
+        ("type", e("CANVAS")),
+        ("name", V::s("Internal Only Canvas")),
+        ("visible", V::Bool(true)),
+        ("opacity", n(1.0)),
+        ("internalOnly", V::Bool(true)),
+    ]));
+    struct A {
+        set: u32,
+        modes: Vec<u32>,
+        vars: Vec<u32>,
+    }
+    let mut alloc: Vec<A> = Vec::new();
+    for c in colls {
+        let set = *next;
+        *next += 1;
+        let modes: Vec<u32> = c.modes.iter().map(|_| { let g = *next; *next += 1; g }).collect();
+        let vars: Vec<u32> = c.vars.iter().map(|v| { let g = *next; *next += 1; sh.vars.insert(v.name.clone(), (g, v.ty)); g }).collect();
+        alloc.push(A { set, modes, vars });
+    }
+    let mut pos = 0usize;
+    for (c, a) in colls.iter().zip(&alloc) {
+        out.push(V::O(vec![
+            ("guid", guid(a.set)),
+            ("phase", e("CREATED")),
+            ("parentIndex", V::O(vec![("guid", guid(canvas)), ("position", V::s(position(pos)))])),
+            ("type", e("VARIABLE_SET")),
+            ("name", V::s(c.name.clone())),
+            (
+                "variableSetModes",
+                V::A(c.modes.iter().zip(&a.modes).enumerate().map(|(i, (name, g))| V::O(vec![("id", guid(*g)), ("name", V::s(name.clone())), ("sortPosition", V::s("!".repeat(i + 1)))])).collect()),
+            ),
+        ]));
+        pos += 1;
+        for (v, vg) in c.vars.iter().zip(&a.vars) {
+            let entries: Vec<V> = v
+                .values
+                .iter()
+                .zip(&a.modes)
+                .filter_map(|(val, mg)| {
+                    let val = val.as_ref()?;
+                    let data = match val {
+                        TokVal::Color(c) => V::O(vec![("value", V::O(vec![("colorValue", V::O(vec![("r", n(c[0])), ("g", n(c[1])), ("b", n(c[2])), ("a", n(c[3]))]))])), ("dataType", e("COLOR")), ("resolvedDataType", e("COLOR"))]),
+                        TokVal::Float(x) => V::O(vec![("value", V::O(vec![("floatValue", n(*x))])), ("dataType", e("FLOAT")), ("resolvedDataType", e("FLOAT"))]),
+                        TokVal::Str(s) => V::O(vec![("value", V::O(vec![("textValue", V::s(s.clone()))])), ("dataType", e("STRING")), ("resolvedDataType", e("STRING"))]),
+                        TokVal::Alias(name) => match sh.vars.get(name) {
+                            Some((g, t)) if *t == v.ty => alias_data(*g, v.ty),
+                            _ => {
+                                *warnings.entry(format!("token alias '{name}' could not be resolved")).or_default() += 1;
+                                return None;
+                            }
+                        },
+                    };
+                    Some(V::O(vec![("modeID", guid(*mg)), ("variableData", data)]))
+                })
+                .collect();
+            out.push(V::O(vec![
+                ("guid", guid(*vg)),
+                ("phase", e("CREATED")),
+                ("parentIndex", V::O(vec![("guid", guid(canvas)), ("position", V::s(position(pos)))])),
+                ("type", e("VARIABLE")),
+                ("name", V::s(v.name.clone())),
+                ("isPublishable", V::Bool(true)),
+                ("variableSetID", V::O(vec![("guid", guid(a.set))])),
+                ("variableResolvedType", e(v.ty)),
+                ("variableDataValues", V::O(vec![("entries", V::A(entries))])),
+                ("variableScopes", V::A(vec![e("ALL_SCOPES")])),
+            ]));
+            pos += 1;
+        }
+    }
+}
+
 impl Conv<'_> {
+    fn alloc(&mut self, sid: &str) -> u32 {
+        if !sid.is_empty() {
+            if let Some(&g) = self.sh.ids.get(sid) {
+                return g;
+            }
+        }
+        let g = self.next;
+        self.next += 1;
+        if !sid.is_empty() {
+            self.sh.ids.insert(sid.to_string(), g);
+        }
+        g
+    }
+
+    /// Variant property values of a component main instance.
+    fn variant_props(&self, s: &Value) -> Vec<(String, String)> {
+        let comp = st(s, "componentId").and_then(|c| self.comps.get(c));
+        let mut out = Vec::new();
+        if let Some(vp) = comp.map(|c| &c["variantProperties"]).or(Some(&s["variantProperties"])) {
+            match vp {
+                Value::Array(a) => {
+                    for it in a {
+                        if let (Some(k), Some(v)) = (it["name"].as_str(), it["value"].as_str()) {
+                            out.push((k.to_string(), v.to_string()));
+                        }
+                    }
+                }
+                Value::Object(m) => {
+                    for (k, v) in m {
+                        if let Some(v) = v.as_str() {
+                            out.push((k.clone(), v.to_string()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if out.is_empty() {
+            let name = st(s, "variantName").or(comp.and_then(|c| c["variantName"].as_str())).or(st(s, "name")).unwrap_or("");
+            out = name.split(',').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect();
+        }
+        out
+    }
+
+    /// Marks a Penpot variant container as a Figma component set.
+    fn variant_container(&mut self, s: &Value, sid: &str, p: &mut Props) {
+        let kids: Vec<&Value> = s["shapes"].as_array().into_iter().flatten().filter_map(|i| i.as_str()).filter_map(|i| self.page.objects.get(i)).filter(|k| k["mainInstance"].as_bool() == Some(true)).collect();
+        let mut order: Vec<(String, Vec<String>)> = Vec::new();
+        for k in &kids {
+            for (pk, pv) in self.variant_props(k) {
+                match order.iter_mut().find(|o| o.0 == pk) {
+                    Some(o) => {
+                        if !o.1.contains(&pv) {
+                            o.1.push(pv)
+                        }
+                    }
+                    None => order.push((pk, vec![pv])),
+                }
+            }
+        }
+        if order.is_empty() {
+            self.warn("variant container without readable variant properties: imported as plain frame");
+            return;
+        }
+        let mut defs = Vec::new();
+        let mut def_nodes = Vec::new();
+        for (name, vals) in &order {
+            self.sh.prop_next += 1;
+            let id = self.sh.prop_next;
+            defs.push((name.clone(), id));
+            let first = vals[0].clone();
+            def_nodes.push(V::O(vec![
+                ("id", V::O(vec![("sessionID", n(0.0)), ("localID", n(id as f64))])),
+                ("name", V::s(name.clone())),
+                ("initialValue", V::O(vec![("textValue", V::O(vec![("characters", V::s(first.clone()))]))])),
+                ("type", e("VARIANT")),
+                ("preferredValues", V::O(vec![("stringValues", V::A(vals.iter().cloned().map(V::S).collect()))])),
+                ("varValue", V::O(vec![("value", V::O(vec![("textValue", V::s(first))])), ("dataType", e("STRING")), ("resolvedDataType", e("STRING"))])),
+            ]));
+        }
+        self.sh.variant_defs.insert(sid.to_string(), defs);
+        p.push(("isPublishable", V::Bool(false)));
+        p.push(("isStateGroup", V::Bool(true)));
+        p.push((
+            "stateGroupPropertyValueOrders",
+            V::A(order.iter().map(|(k, v)| V::O(vec![("property", V::s(k.clone())), ("values", V::A(v.iter().cloned().map(V::S).collect()))])).collect()),
+        ));
+        p.push(("componentPropDefs", V::A(def_nodes)));
+        *self.stats.entry("variant_sets").or_default() += 1;
+    }
+
+    /// Binds colors/tokens used by a shape to the corresponding variables.
+    fn bind_variables(&mut self, s: &Value, p: &mut Props) {
+        let color_guid = |me: &Self, name: &str| me.sh.vars.get(&tokens::norm_name(name)).copied();
+        // library colors referenced by fills / strokes
+        for (key, src, ref_key) in [("fillPaints", "fills", "fillColorRefId"), ("strokePaints", "strokes", "strokeColorRefId")] {
+            let refs: Vec<Option<String>> = s[src].as_array().into_iter().flatten().map(|x| x[ref_key].as_str().and_then(|id| self.sh.color_vars.get(id).cloned())).collect();
+            if refs.iter().all(|r| r.is_none()) {
+                continue;
+            }
+            let guids: Vec<Option<u32>> = refs.iter().map(|r| r.as_ref().and_then(|n| color_guid(self, n)).map(|x| x.0)).collect();
+            if let Some(V::A(paints)) = prop_mut(p, key) {
+                for (paint, g) in paints.iter_mut().zip(guids) {
+                    if let (Some(g), V::O(items)) = (g, paint) {
+                        items.retain(|(k, _)| *k != "colorVar");
+                        items.push(("colorVar", alias_data(g, "COLOR")));
+                    }
+                }
+            }
+        }
+        // design tokens applied on the shape
+        let Some(applied) = s["appliedTokens"].as_object() else { return };
+        let mut entries: Vec<V> = Vec::new();
+        for (attr, tok) in applied {
+            let Some(tok) = tok.as_str() else { continue };
+            let Some((g, ty)) = color_guid(self, tok) else {
+                self.warn(format!("applied token '{tok}' has no matching variable"));
+                continue;
+            };
+            let paint_key = match attr.as_str() {
+                "fill" => Some("fillPaints"),
+                "stroke-color" => Some("strokePaints"),
+                _ => None,
+            };
+            if let Some(key) = paint_key {
+                if ty == "COLOR" {
+                    if let Some(V::A(paints)) = prop_mut(p, key) {
+                        if let Some(V::O(items)) = paints.first_mut() {
+                            items.retain(|(k, _)| *k != "colorVar");
+                            items.push(("colorVar", alias_data(g, "COLOR")));
+                        }
+                    }
+                }
+                continue;
+            }
+            let field = match attr.as_str() {
+                "rx" | "ry" | "radius" => Some("CORNER_RADIUS"),
+                "r1" => Some("RECTANGLE_TOP_LEFT_CORNER_RADIUS"),
+                "r2" => Some("RECTANGLE_TOP_RIGHT_CORNER_RADIUS"),
+                "r3" => Some("RECTANGLE_BOTTOM_RIGHT_CORNER_RADIUS"),
+                "r4" => Some("RECTANGLE_BOTTOM_LEFT_CORNER_RADIUS"),
+                "opacity" => Some("OPACITY"),
+                "stroke-width" => Some("STROKE_WEIGHT"),
+                "width" => Some("WIDTH"),
+                "height" => Some("HEIGHT"),
+                "font-size" => Some("FONT_SIZE"),
+                "row-gap" | "column-gap" => Some("STACK_SPACING"),
+                _ => None,
+            };
+            match field {
+                Some(f) if ty == "FLOAT" => entries.push(V::O(vec![("variableData", alias_data(g, "FLOAT")), ("variableField", e(f))])),
+                Some(_) => self.warn(format!("token '{tok}' has the wrong type for '{attr}'")),
+                None => self.warn(format!("applied token attribute '{attr}' is not supported")),
+            }
+        }
+        if !entries.is_empty() {
+            p.push(("variableConsumptionMap", V::O(vec![("entries", V::A(entries))])));
+        }
+    }
+
     fn warn(&mut self, msg: impl Into<String>) {
         *self.warnings.entry(msg.into()).or_default() += 1;
     }
@@ -638,6 +928,7 @@ impl Conv<'_> {
                 self.warn("child referenced but missing");
                 continue;
             };
+            self.variant_ctx = (parent["isVariantContainer"].as_bool() == Some(true)).then(|| st(parent, "id").unwrap_or("").to_string());
             self.shape(shape, parent_guid, parent_abs, idx, layout_parent, masked && i == 0);
             idx += 1;
         }
@@ -658,9 +949,35 @@ impl Conv<'_> {
                 return;
             }
         };
-        let id = self.next;
-        self.next += 1;
+        let sid = st(s, "id").unwrap_or("").to_string();
+        let vctx = self.variant_ctx.take();
+        let is_main = s["mainInstance"].as_bool() == Some(true) && matches!(ty, "frame" | "group");
+        let inst_of: Option<String> = if s["componentRoot"].as_bool() == Some(true) && !is_main && matches!(ty, "frame" | "group") {
+            let cid = st(s, "componentId");
+            let main = cid.and_then(|c| self.comps.get(c)).and_then(|c| c["mainInstanceId"].as_str());
+            match main {
+                Some(m) if self.sh.existing.contains(m) => Some(m.to_string()),
+                _ => {
+                    if cid.is_some() {
+                        self.warn("component copy whose main component is not in the file (external library): imported as plain frame");
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let kind = if is_main {
+            "SYMBOL"
+        } else if inst_of.is_some() {
+            "INSTANCE"
+        } else {
+            kind
+        };
+        let id = self.alloc(&sid);
         *self.stats.entry(match kind {
+            "SYMBOL" => "components",
+            "INSTANCE" => "instances",
             "FRAME" => "frames",
             "GROUP" => "groups",
             "RECTANGLE" => "rectangles",
@@ -830,7 +1147,7 @@ impl Conv<'_> {
                     .iter()
                     .map(|k| f(first, k).unwrap_or(wd))
                     .collect();
-                if (matches!(kind, "FRAME" | "RECTANGLE")) && sides.iter().any(|x| (x - wd).abs() > 1e-6) {
+                if matches!(ty, "frame" | "rect") && sides.iter().any(|x| (x - wd).abs() > 1e-6) {
                     p.push(("borderStrokeWeightsIndependent", V::Bool(true)));
                     p.push(("borderTopWeight", n(sides[0])));
                     p.push(("borderRightWeight", n(sides[1])));
@@ -871,7 +1188,7 @@ impl Conv<'_> {
 
         // type specific
         match kind {
-            "FRAME" | "RECTANGLE" => {
+            _ if matches!(ty, "frame" | "rect") => {
                 let r = [f(s, "r1"), f(s, "r2"), f(s, "r3"), f(s, "r4")].map(|x| x.unwrap_or(0.0));
                 if r.iter().any(|x| *x > 0.0) {
                     if r.iter().all(|x| (x - r[0]).abs() < 1e-9) {
@@ -887,7 +1204,7 @@ impl Conv<'_> {
             }
             _ => {}
         }
-        if kind == "FRAME" {
+        if ty == "frame" {
             p.push(("frameMaskDisabled", V::Bool(s["showContent"].as_bool() == Some(true))));
             self.layout(s, &mut p);
         }
@@ -909,10 +1226,35 @@ impl Conv<'_> {
             self.text(s, &mut p);
         }
 
+        if let Some(main) = &inst_of {
+            let sym = self.alloc(main);
+            p.push(("symbolData", V::O(vec![("symbolID", guid(sym)), ("symbolOverrides", V::A(vec![]))])));
+        }
+        if is_main {
+            p.push(("isSymbolPublishable", V::Bool(false)));
+            if let Some(defs) = vctx.as_ref().and_then(|c| self.sh.variant_defs.get(c)).cloned() {
+                let props = self.variant_props(s);
+                let specs: Vec<V> = props
+                    .iter()
+                    .filter_map(|(k, v)| defs.iter().find(|d| &d.0 == k).map(|d| V::O(vec![("propDefId", V::O(vec![("sessionID", n(0.0)), ("localID", n(d.1 as f64))])), ("value", V::s(v.clone()))])))
+                    .collect();
+                if !specs.is_empty() {
+                    let nm = props.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ");
+                    if let Some((_, slot)) = p.iter_mut().find(|(k, _)| *k == "name") {
+                        *slot = V::s(nm);
+                    }
+                    p.push(("variantPropSpecs", V::A(specs)));
+                }
+            }
+        }
+        if s["isVariantContainer"].as_bool() == Some(true) && ty == "frame" {
+            self.variant_container(s, &sid, &mut p);
+        }
+        self.bind_variables(s, &mut p);
         self.nodes.push(V::O(p));
 
-        if matches!(kind, "FRAME" | "GROUP" | "BOOLEAN_OPERATION") {
-            let lp = (kind == "FRAME" && st(s, "layout") == Some("flex")).then_some(s);
+        if matches!(kind, "FRAME" | "GROUP" | "BOOLEAN_OPERATION" | "SYMBOL" | "INSTANCE") {
+            let lp = (ty == "frame" && st(s, "layout") == Some("flex")).then_some(s);
             self.children(s, id, abs, lp);
         }
     }
@@ -1140,5 +1482,50 @@ mod tests {
         let m = M { a: 2.0, c: 1.0, e: 5.0, b: 0.5, d: 3.0, f: -2.0 };
         let i = m.mul(&m.inv());
         assert!((i.a - 1.0).abs() < 1e-9 && i.e.abs() < 1e-9 && i.f.abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod component_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn shape(id: &str, ty: &str, parent: &str, x: f64, extra: Value) -> Value {
+        let mut v = json!({"id": id, "name": id, "type": ty, "x": x, "y": 0.0, "width": 50.0, "height": 20.0, "rotation": 0,
+            "selrect": {"x": x, "y": 0.0, "width": 50.0, "height": 20.0}, "parentId": parent, "frameId": parent, "fills": [], "strokes": []});
+        if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        v
+    }
+
+    #[test]
+    fn components_variants_instances() {
+        let mut objects = HashMap::new();
+        let r = ROOT_ID;
+        objects.insert(r.to_string(), shape(r, "frame", r, 0.0, json!({"shapes": ["vc", "copy"]})));
+        objects.insert("vc".into(), shape("vc", "frame", r, 0.0, json!({"isVariantContainer": true, "shapes": ["m1", "m2"]})));
+        for (id, val, comp) in [("m1", "A", "c1"), ("m2", "B", "c2")] {
+            objects.insert(id.into(), shape(id, "frame", "vc", 0.0, json!({"mainInstance": true, "componentRoot": true, "componentId": comp, "shapes": []})));
+            let _ = val;
+        }
+        objects.insert("copy".into(), shape("copy", "frame", r, 100.0, json!({"componentRoot": true, "componentId": "c2", "shapes": []})));
+        let mut components = HashMap::new();
+        components.insert("c1".to_string(), json!({"id": "c1", "mainInstanceId": "m1", "variantProperties": [{"name": "Kind", "value": "A"}]}));
+        components.insert("c2".to_string(), json!({"id": "c2", "mainInstanceId": "m2", "variantProperties": [{"name": "Kind", "value": "B"}]}));
+        let project = Project { name: "T".into(), pages: vec![Page { id: "P".into(), name: "P".into(), index: 0, objects }], components, colors: vec![], tokens: None };
+        let out = convert(&project);
+        let ty = |v: &V| v.get("type").and_then(V::str).unwrap_or("").to_string();
+        let count = |t: &str| out.nodes.iter().filter(|n| ty(n) == t).count();
+        assert_eq!(count("SYMBOL"), 2);
+        assert_eq!(count("INSTANCE"), 1);
+        let set = out.nodes.iter().find(|n| matches!(n.get("isStateGroup"), Some(V::Bool(true)))).expect("variant set");
+        assert_eq!(set.get("componentPropDefs").unwrap().arr().len(), 1);
+        let sym = out.nodes.iter().find(|n| ty(n) == "SYMBOL" && n.get("name").and_then(V::str) == Some("Kind=B")).expect("named variant");
+        let inst = out.nodes.iter().find(|n| ty(n) == "INSTANCE").unwrap();
+        // the instance points at the variant it was copied from
+        let local = |v: Option<&V>| v.and_then(|g| g.get("localID")).and_then(V::num);
+        assert_eq!(local(inst.get("symbolData").and_then(|d| d.get("symbolID"))), local(sym.get("guid")));
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     }
 }

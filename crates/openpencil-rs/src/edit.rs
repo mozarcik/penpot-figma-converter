@@ -12,19 +12,19 @@ pub fn nodes(doc: &mut FigDoc) -> Result<&mut Vec<V>> {
     }
 }
 
-fn g_of(v: &V) -> Option<Guid> {
+pub fn g_of(v: &V) -> Option<Guid> {
     v.get("guid").and_then(guid_of)
 }
-fn parent_of(v: &V) -> Option<Guid> {
+pub fn parent_of(v: &V) -> Option<Guid> {
     v.get("parentIndex").and_then(|p| p.get("guid")).and_then(guid_of)
 }
-fn guid_v(g: Guid) -> V {
+pub fn guid_v(g: Guid) -> V {
     V::O(vec![("sessionID", V::N(g.0 as f64)), ("localID", V::N(g.1 as f64))])
 }
-fn pos_of(v: &V) -> String {
+pub fn pos_of(v: &V) -> String {
     v.get("parentIndex").and_then(|p| p.get("position")).and_then(V::str).unwrap_or("").to_string()
 }
-fn ty_of(v: &V) -> &str {
+pub fn ty_of(v: &V) -> &str {
     v.get("type").and_then(V::str).unwrap_or("")
 }
 
@@ -55,15 +55,34 @@ pub fn subtree(ns: &[V], g: Guid) -> Vec<usize> {
     out
 }
 
-fn next_position(ns: &[V], parent: Guid) -> String {
+pub fn next_position(ns: &[V], parent: Guid) -> String {
     match children(ns, parent).last() {
         Some(&i) => format!("{}!", pos_of(&ns[i])),
         None => "!".into(),
     }
 }
 
-fn new_guid(ns: &[V], session: u32) -> Guid {
-    (session, ns.iter().filter_map(g_of).filter(|g| g.0 == session).map(|g| g.1).max().unwrap_or(0) + 1)
+pub fn new_guid(ns: &[V], session: u32) -> Guid {
+    let mut max = ns.iter().filter_map(g_of).filter(|g| g.0 == session).map(|g| g.1).max().unwrap_or(0);
+    // ids that live in the same space but are not nodes: variable modes, component property definitions
+    for n in ns {
+        for m in n.get("variableSetModes").map(|a| a.arr()).unwrap_or(&[]) {
+            if let Some(g) = m.get("id").and_then(guid_of).filter(|g| g.0 == session) {
+                max = max.max(g.1);
+            }
+        }
+        for d in n.get("componentPropDefs").map(|a| a.arr()).unwrap_or(&[]) {
+            if let Some(g) = d.get("id").and_then(guid_of).filter(|g| g.0 == session) {
+                max = max.max(g.1);
+            }
+        }
+    }
+    (session, max + 1)
+}
+
+/// Session id used for new objects that are not tied to a parent (variables, sets).
+pub fn doc_session(ns: &[V]) -> u32 {
+    ns.iter().filter_map(g_of).map(|g| g.0).find(|s| *s != 0).unwrap_or(1)
 }
 
 pub fn parse_color(s: &str) -> Result<(f64, f64, f64, f64)> {
@@ -80,7 +99,7 @@ pub fn parse_color(s: &str) -> Result<(f64, f64, f64, f64)> {
     }
 }
 
-fn solid(s: &str) -> Result<V> {
+pub fn solid(s: &str) -> Result<V> {
     let (r, g, b, a) = parse_color(s)?;
     Ok(V::O(vec![
         ("type", V::s("SOLID")),
@@ -91,7 +110,7 @@ fn solid(s: &str) -> Result<V> {
     ]))
 }
 
-fn paints(s: &str) -> Result<V> {
+pub fn paints(s: &str) -> Result<V> {
     if s == "none" || s.is_empty() {
         return Ok(V::A(vec![]));
     }
@@ -109,22 +128,22 @@ fn boolean(s: &str, key: &str) -> Result<bool> {
     }
 }
 
-fn matrix_get(v: &V) -> [f64; 6] {
+pub fn matrix_get(v: &V) -> [f64; 6] {
     let m = v.get("transform");
     let g = |k: &str, d: f64| m.and_then(|m| m.get(k)).and_then(V::num).unwrap_or(d);
     [g("m00", 1.0), g("m01", 0.0), g("m02", 0.0), g("m10", 0.0), g("m11", 1.0), g("m12", 0.0)]
 }
-fn matrix_set(v: &mut V, m: [f64; 6]) {
+pub fn matrix_set(v: &mut V, m: [f64; 6]) {
     v.set(
         "transform",
         V::O(vec![("m00", V::N(m[0])), ("m01", V::N(m[1])), ("m02", V::N(m[2])), ("m10", V::N(m[3])), ("m11", V::N(m[4])), ("m12", V::N(m[5]))]),
     );
 }
-fn size_get(v: &V) -> (f64, f64) {
+pub fn size_get(v: &V) -> (f64, f64) {
     let s = v.get("size");
     (s.and_then(|s| s.get("x")).and_then(V::num).unwrap_or(0.0), s.and_then(|s| s.get("y")).and_then(V::num).unwrap_or(0.0))
 }
-fn size_set(v: &mut V, w: f64, h: f64) {
+pub fn size_set(v: &mut V, w: f64, h: f64) {
     v.set("size", V::O(vec![("x", V::N(w)), ("y", V::N(h))]));
 }
 
@@ -142,7 +161,7 @@ pub fn weight_name(w: u32) -> &'static str {
     }
 }
 
-fn set_text(v: &mut V, text: &str) {
+pub fn set_text(v: &mut V, text: &str) {
     let lines: Vec<V> = text
         .split('\n')
         .map(|_| {
